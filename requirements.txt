@@ -1,4 +1,5 @@
 streamlit>=1.40
 anthropic>=0.40
+google-genai>=1.30
 pillow>=10.0
 pandas>=2.0
