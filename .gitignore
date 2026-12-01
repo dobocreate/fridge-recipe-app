@@ -1,0 +1,19 @@
+# 秘密情報(絶対にコミットしない)
+.streamlit/secrets.toml
+.env
+.env.*
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# エディタ・OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# アプリが出力するレシピ保存ファイル
+fridge_recipe_*.md
