@@ -39,16 +39,176 @@ def prepare_image(data: bytes) -> tuple[str, str]:
     return "image/jpeg", base64.standard_b64encode(buf.getvalue()).decode()
 
 
-# ---------- Claude API ----------
-def get_client(api_key: str | None = None):
-    import anthropic
+# ---------- AIバックエンド(demo / gemini / anthropic) ----------
+# parts: [("text", str) | ("image", media_type, base64)]  を渡し、tool のスキーマに沿った dict を返す。
+GEMINI_MODEL = os.environ.get("FRIDGE_RECIPE_GEMINI_MODEL", "gemini-2.5-flash")
 
-    key = api_key or os.environ.get("ANTHROPIC_API_KEY")
-    if not key:
-        raise RuntimeError(
-            "ANTHROPIC_API_KEY が設定されていません。環境変数または .streamlit/secrets.toml に設定してください。"
+
+class AnthropicBackend:
+    name = "anthropic"
+    is_demo = False
+
+    def __init__(self, api_key: str):
+        import anthropic
+
+        self._c = anthropic.Anthropic(api_key=api_key)
+
+    def structured(self, parts, tool, max_tokens, context=None):
+        content = []
+        for p in parts:
+            if p[0] == "text":
+                content.append({"type": "text", "text": p[1]})
+            else:
+                content.append({"type": "image", "source": {"type": "base64", "media_type": p[1], "data": p[2]}})
+        resp = self._c.messages.create(
+            model=MODEL,
+            max_tokens=max_tokens,
+            tools=[tool],
+            tool_choice={"type": "tool", "name": tool["name"]},
+            messages=[{"role": "user", "content": content}],
         )
-    return anthropic.Anthropic(api_key=key)
+        for block in resp.content:
+            if getattr(block, "type", None) == "tool_use" and block.name == tool["name"]:
+                return block.input
+        raise RuntimeError("AIから想定した形式の応答が得られませんでした。もう一度お試しください。")
+
+
+class GeminiBackend:
+    name = "gemini"
+    is_demo = False
+
+    def __init__(self, api_key: str):
+        from google import genai
+
+        self._c = genai.Client(api_key=api_key)
+
+    def structured(self, parts, tool, max_tokens, context=None):
+        import json
+
+        from google.genai import types
+
+        contents = []
+        for p in parts:
+            if p[0] == "text":
+                contents.append(p[1])
+            else:
+                contents.append(types.Part.from_bytes(data=base64.b64decode(p[2]), mime_type=p[1]))
+        resp = self._c.models.generate_content(
+            model=GEMINI_MODEL,
+            contents=contents,
+            config=types.GenerateContentConfig(
+                response_mime_type="application/json",
+                response_json_schema=tool["input_schema"],
+                max_output_tokens=max_tokens,
+            ),
+        )
+        try:
+            return json.loads(resp.text)
+        except (TypeError, ValueError) as e:
+            raise RuntimeError("AIから想定した形式の応答が得られませんでした。もう一度お試しください。") from e
+
+
+class DemoBackend:
+    """APIキー不要のサンプル応答。画面の流れ(写真→食材→献立)の確認用。写真の中身は見ていない。"""
+
+    name = "demo"
+    is_demo = True
+
+    _SAMPLE_INGREDIENTS = [
+        ("キャベツ", "野菜", "高"), ("にんじん", "野菜", "高"), ("玉ねぎ", "野菜", "高"),
+        ("豚こま切れ肉", "肉", "高"), ("卵", "卵・乳製品", "高"), ("豆腐", "大豆製品", "中"),
+        ("牛乳", "卵・乳製品", "中"), ("ご飯", "主食", "中"), ("味噌", "調味料", "高"),
+        ("ケチャップ", "調味料", "低"),
+    ]
+
+    def structured(self, parts, tool, max_tokens, context=None):
+        if tool["name"] == INGREDIENT_TOOL["name"]:
+            return {
+                "ingredients": [
+                    {"name": n, "category": c, "confidence": f} for n, c, f in self._SAMPLE_INGREDIENTS
+                ]
+            }
+        return self._recipes(context or {})
+
+    @staticmethod
+    def _recipes(ctx: dict) -> dict:
+        names = ctx.get("ingredients") or ["キャベツ", "豚肉", "卵"]
+        n = int(ctx.get("dish_count", 2))
+        sv = int(ctx.get("servings", 2))
+        limit = int(ctx.get("time_limit_min", 30))
+        beginner = ctx.get("level") == "初心者"
+        pick = lambda i: names[i % len(names)]  # noqa: E731
+        fridge = set(names)
+
+        def ing(name, amount):
+            return {"name": name, "amount": amount, "from_fridge": name in fridge}
+
+        a, b, c, d = pick(0), pick(1), pick(2), pick(3)
+        templates = [
+            {
+                "name": f"{a}と{b}の塩炒め", "role": "主菜", "time_min": 15,
+                "ingredients": [ing(a, "適量"), ing(b, "適量"), ing("塩", "小さじ1/2"), ing("サラダ油", "大さじ1")],
+                "steps": [f"{a}と{b}を食べやすい大きさに切る", "フライパンに油を熱し、中火で2〜3分炒める",
+                          "塩とこしょうで味を調える" if beginner else "塩・こしょうで調味し、強火でさっと仕上げる"],
+                "tip": "火を通しすぎないのがコツです。",
+            },
+            {
+                "name": f"{c}の味噌汁", "role": "汁物", "time_min": 10,
+                "ingredients": [ing(c, "適量"), ing("味噌", "大さじ1と1/2"), ing("だしの素", "小さじ1"), ing("水", "400ml")],
+                "steps": ["鍋に水とだしの素を入れて沸かす", f"{c}を切って入れ、柔らかくなるまで煮る", "火を弱めて味噌を溶き入れる"],
+            },
+            {
+                "name": f"{d}のごま和え", "role": "副菜", "time_min": 10,
+                "ingredients": [ing(d, "適量"), ing("すりごま", "大さじ1"), ing("醤油", "小さじ1")],
+                "steps": [f"{d}を食べやすく切り、電子レンジ(600W)で2分加熱する", "水気を切り、すりごまと醤油で和える"],
+            },
+            {
+                "name": "ふわとろ卵スープ", "role": "汁物", "time_min": 10,
+                "ingredients": [ing("卵", "2個"), ing("鶏がらスープの素", "小さじ2"), ing("水", "400ml")],
+                "steps": ["鍋に水とスープの素を入れて沸かす", "溶き卵を細く回し入れ、固まったら火を止める"],
+            },
+            {
+                "name": "かんたん卵かけ丼", "role": "主食", "time_min": 5,
+                "ingredients": [ing("ご飯", "茶碗2杯"), ing("卵", "2個"), ing("醤油", "適量")],
+                "steps": ["温かいご飯に卵をのせ、醤油をかける"],
+            },
+        ]
+        recipes = templates[:n] if n <= len(templates) else templates
+        for r in recipes:
+            r["servings"] = sv
+        total = min(limit, max(r["time_min"] for r in recipes) + 5 * (len(recipes) - 1))
+        shopping = sorted({i["name"] for r in recipes for i in r["ingredients"]
+                           if not i["from_fridge"] and i["name"] not in
+                           {"塩", "サラダ油", "味噌", "醤油", "水", "だしの素", "こしょう", "鶏がらスープの素", "すりごま"}})
+        return {
+            "menu_summary": f"【デモ表示】食材を使った{len(recipes)}品の献立(サンプル)",
+            "total_time_min": total,
+            "workflow": ["【デモ】実際のAI接続時は、ここに全品の効率的な段取りが入ります。"]
+            + [f"{r['name']}を作る({r['time_min']}分)" for r in recipes],
+            "recipes": recipes,
+            "shopping_list": shopping,
+        }
+
+
+def get_client(provider: str | None = None, api_key: str | None = None):
+    """provider: 'demo' | 'gemini' | 'anthropic' | None(キーがあれば自動判定、無ければdemo)"""
+    gem = api_key if provider == "gemini" else None
+    ant = api_key if provider == "anthropic" else None
+    gem = gem or os.environ.get("GEMINI_API_KEY")
+    ant = ant or os.environ.get("ANTHROPIC_API_KEY")
+    if provider is None:
+        provider = "gemini" if gem else "anthropic" if ant else "demo"
+    if provider == "demo":
+        return DemoBackend()
+    if provider == "gemini":
+        if not gem:
+            raise RuntimeError("GEMINI_API_KEY が設定されていません。環境変数か .streamlit/secrets.toml に設定してください。")
+        return GeminiBackend(gem)
+    if provider == "anthropic":
+        if not ant:
+            raise RuntimeError("ANTHROPIC_API_KEY が設定されていません。環境変数か .streamlit/secrets.toml に設定してください。")
+        return AnthropicBackend(ant)
+    raise ValueError(f"未対応のプロバイダーです: {provider}")
 
 
 INGREDIENT_TOOL = {
@@ -138,41 +298,25 @@ RECIPE_TOOL = {
 }
 
 
-def _tool_input(response, tool_name: str) -> dict:
-    for block in response.content:
-        if getattr(block, "type", None) == "tool_use" and block.name == tool_name:
-            return block.input
-    raise RuntimeError("AIから想定した形式の応答が得られませんでした。もう一度お試しください。")
-
-
 def detect_ingredients(client, images: list[tuple[str, str]]) -> list[dict]:
     """画像群から食材を認識する。images は prepare_image の戻り値のリスト。"""
-    content = []
+    parts = []
     for i, (media_type, b64) in enumerate(images, 1):
-        content.append({"type": "text", "text": f"写真{i}:"})
-        content.append(
-            {"type": "image", "source": {"type": "base64", "media_type": media_type, "data": b64}}
-        )
-    content.append(
-        {
-            "type": "text",
-            "text": (
+        parts.append(("text", f"写真{i}:"))
+        parts.append(("image", media_type, b64))
+    parts.append(
+        (
+            "text",
+            (
                 "これらは冷蔵庫・野菜室・冷凍庫などの写真です。料理に使える食材と主要な調味料を識別し、"
                 "report_ingredients で報告してください。\n"
                 "- 同じ食材は複数写真で重複させず1件にまとめる\n"
                 "- 判別がつかないものは confidence を「低」にする。推測で具体名を断定しない\n"
                 "- 容器の中身が見えないものは含めない"
             ),
-        }
+        )
     )
-    resp = client.messages.create(
-        model=MODEL,
-        max_tokens=2000,
-        tools=[INGREDIENT_TOOL],
-        tool_choice={"type": "tool", "name": INGREDIENT_TOOL["name"]},
-        messages=[{"role": "user", "content": content}],
-    )
-    return _tool_input(resp, INGREDIENT_TOOL["name"]).get("ingredients", [])
+    return client.structured(parts, INGREDIENT_TOOL, 2000).get("ingredients", [])
 
 
 def generate_recipes(
@@ -199,14 +343,14 @@ def generate_recipes(
         "- 手順は番号なしの文で、1要素1工程\n"
         "- workflow は全品の段取り(どれから始め、何を待つ間に何をするか)を書く。1品のみの場合は短くてよい"
     )
-    resp = client.messages.create(
-        model=MODEL,
-        max_tokens=6000,
-        tools=[RECIPE_TOOL],
-        tool_choice={"type": "tool", "name": RECIPE_TOOL["name"]},
-        messages=[{"role": "user", "content": prompt}],
-    )
-    return _tool_input(resp, RECIPE_TOOL["name"])
+    context = {
+        "ingredients": ingredients,
+        "dish_count": dish_count,
+        "level": level,
+        "time_limit_min": time_limit_min,
+        "servings": servings,
+    }
+    return client.structured([("text", prompt)], RECIPE_TOOL, 6000, context)
 
 
 # ---------- 出力 ----------

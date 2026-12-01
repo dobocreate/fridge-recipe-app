@@ -1,5 +1,6 @@
 """冷蔵庫の写真からレシピを提案するアプリ(Streamlit / スマホ対応)"""
 import hashlib
+import os
 
 import pandas as pd
 import streamlit as st
@@ -27,17 +28,38 @@ ss.setdefault("conditions", None)
 ss.setdefault("first_name", None)
 
 
-def client():
-    key = None
+def _secret(name):
     try:
-        key = st.secrets.get("ANTHROPIC_API_KEY")
+        return st.secrets.get(name)
     except Exception:
-        pass
-    return core.get_client(key)
+        return None
+
+
+@st.cache_resource
+def _client(provider, gemini_key, anthropic_key):
+    return core.get_client(provider, gemini_key if provider == "gemini" else anthropic_key)
+
+
+def client():
+    """APIキー(secrets/環境変数)があれば実AI、無ければデモ(サンプル応答)で動かす。
+    FRIDGE_RECIPE_PROVIDER(demo/gemini/anthropic)で明示指定も可能。"""
+    gem = _secret("GEMINI_API_KEY") or os.environ.get("GEMINI_API_KEY")
+    ant = _secret("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_API_KEY")
+    provider = _secret("FRIDGE_RECIPE_PROVIDER") or os.environ.get("FRIDGE_RECIPE_PROVIDER")
+    provider = provider or ("gemini" if gem else "anthropic" if ant else "demo")
+    return _client(provider, gem, ant)
 
 
 st.title("🍳 冷蔵庫レシピ")
 st.caption("冷蔵庫の中身を撮影すると、条件に合わせたレシピを提案します。")
+try:
+    if client().is_demo:
+        st.info(
+            "🧪 **デモモード**: AIは接続されていません。写真の内容に関係なくサンプルの食材・献立を表示します"
+            "(画面の流れの確認用)。実際のAIを使うには `GEMINI_API_KEY` を設定してください。"
+        )
+except Exception as e:  # noqa: BLE001
+    st.error(str(e))
 
 # ---------------- STEP 1: 写真 ----------------
 st.header("① 冷蔵庫を撮影")
